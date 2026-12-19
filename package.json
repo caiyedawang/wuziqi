@@ -1,0 +1,13 @@
+{
+  "name": "wuziqi",
+  "version": "1.0.0",
+  "private": true,
+  "description": "五子棋：本地人机/双人 + 局域网/联机对战",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
