@@ -31,6 +31,23 @@
     cursor: pointer;
     touch-action: manipulation; 
   }
+  .hidden { display: none !important; }
+  #netPanel {
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+    margin-bottom: 10px; padding: 10px 14px;
+    background: #2f333a; border: 1px solid #454a52; border-radius: 8px;
+    max-width: 96vw;
+  }
+  #netLobby, #netRoom { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center; }
+  #netPanel input {
+    width: 120px; padding: 6px 10px; border-radius: 6px; border: 1px solid #555;
+    background: #23262b; color: #eee; font-size: 14px; text-transform: uppercase;
+    outline: none;
+  }
+  #netPanel input:focus { border-color: #f0c36d; }
+  #roomInfo { font-size: 14px; color: #f0c36d; }
+  #inviteLink { font-size: 12px; color: #9aa0a8; word-break: break-all; text-align: center; }
+  #netMsg { font-size: 13px; color: #e88; }
 </style>
 </head>
 <body>
@@ -39,7 +56,22 @@
     <span class="status" id="status">黑棋回合</span>
     <button id="modeBtn">模式：人机对战</button>
     <button id="undoBtn">悔棋</button>
+    <button id="resignBtn" class="hidden">认输</button>
     <button id="restartBtn">重新开始</button>
+    <button id="netBtn" class="hidden">联机对战</button>
+  </div>
+  <div id="netPanel" class="hidden">
+    <div id="netLobby">
+      <button id="createRoomBtn">创建房间</button>
+      <input id="roomInput" maxlength="6" placeholder="房间号" autocomplete="off" spellcheck="false">
+      <button id="joinRoomBtn">加入房间</button>
+    </div>
+    <div id="netRoom" class="hidden">
+      <span id="roomInfo"></span>
+      <button id="copyLinkBtn">复制邀请链接</button>
+    </div>
+    <div id="inviteLink"></div>
+    <div id="netMsg"></div>
   </div>
   <canvas id="board"></canvas>
 
@@ -59,6 +91,9 @@ ctx.scale(dpr, dpr);
 
 let board, current, history, gameOver, winCells, hover, mode = 'ai', busy = false, aiTimer = null;
 
+const IS_HTTP = location.protocol === 'http:' || location.protocol === 'https:';
+let online = null;
+
 const inBounds = (r, c) => r >= 0 && r < SIZE && c >= 0 && c < SIZE;
 
 function reset() {
@@ -76,11 +111,18 @@ function reset() {
 }
 
 function canPlay() {
+  if (online && online.active) return !gameOver && current === online.color;
   return !gameOver && !busy && (mode === 'pvp' || current === BLACK);
 }
 
 function place(r, c) {
   if (board[r][c] || gameOver || busy) return;
+  if (online && online.active) {
+    hover = null;
+    sendNet({ t: 'move', r, c });
+    draw();
+    return;
+  }
   board[r][c] = current;
   history.push({ r, c, p: current });
   winCells = checkWin(r, c, current);
@@ -111,7 +153,7 @@ function scheduleAI() {
 }
 
 function undo() {
-  if (busy || !history.length) return;
+  if (online || busy || !history.length) return;
   const n = mode === 'ai' ? 2 : 1;
   let removed = 0;
   while (removed < n && history.length) {
@@ -286,6 +328,37 @@ function draw() {
 
 function updateUI() {
   const statusEl = document.getElementById('status');
+  const undoBtn = document.getElementById('undoBtn');
+  const modeBtn = document.getElementById('modeBtn');
+  const restartBtn = document.getElementById('restartBtn');
+  const resignBtn = document.getElementById('resignBtn');
+  document.getElementById('netBtn').classList.toggle('hidden', !IS_HTTP);
+
+  if (online) {
+    modeBtn.textContent = '退出联机';
+    resignBtn.classList.toggle('hidden', !online.active || gameOver);
+    if (online.active) {
+      undoBtn.disabled = true;
+      restartBtn.disabled = !gameOver;
+      restartBtn.textContent = '再来一局';
+      if (gameOver) {
+        statusEl.textContent = online.winner === 0 ? '平局' : (online.winner === online.color ? '你赢了！' : '你输了');
+      } else {
+        statusEl.textContent = current === online.color ? '轮到你落子' : '等待对方…';
+      }
+    } else {
+      undoBtn.disabled = true;
+      restartBtn.disabled = true;
+      restartBtn.textContent = '重新开始';
+      statusEl.textContent = online.code ? '等待对手加入…' : '创建或加入房间';
+    }
+    return;
+  }
+
+  resignBtn.classList.add('hidden');
+  modeBtn.textContent = mode === 'ai' ? '模式：人机对战' : '模式：双人对战';
+  restartBtn.disabled = false;
+  restartBtn.textContent = '重新开始';
   if (gameOver) {
     statusEl.textContent = winCells ? (current === BLACK ? '黑棋胜利！' : '白棋胜利！') : '平局';
   } else if (busy) {
@@ -293,8 +366,7 @@ function updateUI() {
   } else {
     statusEl.textContent = current === BLACK ? '黑棋回合' : '白棋回合';
   }
-  document.getElementById('undoBtn').disabled = busy || history.length === 0;
-  document.getElementById('modeBtn').textContent = mode === 'ai' ? '模式：人机对战' : '模式：双人对战';
+  undoBtn.disabled = busy || history.length === 0;
 }
 
 function posFromEvent(e) {
@@ -331,14 +403,179 @@ canvas.addEventListener('mouseleave', () => {
   if (hover) { hover = null; draw(); }
 });
 
-document.getElementById('restartBtn').addEventListener('click', reset);
+// ---------- 联机对战 ----------
+function setNetMsg(text) {
+  document.getElementById('netMsg').textContent = text;
+}
+
+function updateNetPanel() {
+  const inRoom = !!(online && online.code);
+  document.getElementById('netLobby').classList.toggle('hidden', inRoom);
+  document.getElementById('netRoom').classList.toggle('hidden', !inRoom);
+  if (inRoom) {
+    const colorText = online.color === BLACK ? '（你执黑）' : online.color === WHITE ? '（你执白）' : '';
+    document.getElementById('roomInfo').textContent = '房间号 ' + online.code + colorText;
+    document.getElementById('inviteLink').textContent = location.origin + '/?room=' + online.code;
+  } else {
+    document.getElementById('inviteLink').textContent = '';
+  }
+}
+
+function sendNet(obj) {
+  if (online && online.ws.readyState === WebSocket.OPEN) online.ws.send(JSON.stringify(obj));
+}
+
+function connectNet(then) {
+  if (online) {
+    try { online.ws.close(); } catch {}
+    online = null;
+  }
+  setNetMsg('');
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(proto + '//' + location.host + '/ws');
+  online = { ws, code: null, color: 0, active: false, winner: 0 };
+  ws.onopen = () => then(ws);
+  ws.onmessage = e => {
+    if (!online || online.ws !== ws) return;
+    let msg;
+    try { msg = JSON.parse(e.data); } catch { return; }
+    onNetMessage(msg);
+  };
+  ws.onclose = () => {
+    if (!online || online.ws !== ws) return;
+    const wasActive = online.active;
+    online = null;
+    setNetMsg(wasActive ? '连接已断开，对局结束' : '连接已断开');
+    updateNetPanel();
+    reset();
+  };
+  ws.onerror = () => {};
+  reset();
+  updateNetPanel();
+}
+
+function createRoom() {
+  connectNet(ws => ws.send(JSON.stringify({ t: 'create' })));
+}
+
+function joinRoom(codeArg) {
+  const input = document.getElementById('roomInput');
+  const code = (typeof codeArg === 'string' ? codeArg : input.value).trim().toUpperCase();
+  if (code.length !== 6) { setNetMsg('请输入 6 位房间号'); return; }
+  connectNet(ws => ws.send(JSON.stringify({ t: 'join', code })));
+}
+
+function exitOnline() {
+  if (!online) return;
+  const ws = online.ws;
+  const wasInRoom = !!online.code;
+  online = null;
+  if (wasInRoom) { try { ws.send(JSON.stringify({ t: 'leave' })); } catch {} }
+  try { ws.close(); } catch {}
+  setNetMsg('');
+  updateNetPanel();
+  reset();
+}
+
+function applyState(st) {
+  board = st.board;
+  current = st.turn;
+  gameOver = st.over;
+  winCells = st.win || null;
+  history = st.last ? [{ r: st.last.r, c: st.last.c }] : [];
+  hover = null;
+  busy = false;
+  online.active = true;
+  online.color = st.you;
+  online.winner = st.winner || 0;
+  setNetMsg('');
+  updateNetPanel();
+  updateUI();
+  draw();
+}
+
+function onNetMessage(msg) {
+  switch (msg.t) {
+    case 'room':
+      online.code = msg.code;
+      online.color = msg.color;
+      setNetMsg('');
+      updateNetPanel();
+      updateUI();
+      break;
+    case 'state':
+      applyState(msg);
+      break;
+    case 'peerLeft':
+      online.code = null;
+      online.color = 0;
+      online.active = false;
+      online.winner = 0;
+      setNetMsg('对方已离开房间');
+      updateNetPanel();
+      reset();
+      break;
+    case 'error':
+      setNetMsg(msg.msg || '发生错误');
+      break;
+  }
+}
+
+function copyText(text) {
+  const fallback = () => {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch {}
+    ta.remove();
+    setNetMsg(ok ? '链接已复制' : '复制失败，请手动复制地址栏中的邀请链接');
+  };
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(() => setNetMsg('链接已复制')).catch(fallback);
+  } else {
+    fallback();
+  }
+}
+
+document.getElementById('restartBtn').addEventListener('click', () => {
+  if (online) {
+    if (online.active && gameOver) sendNet({ t: 'restart' });
+    return;
+  }
+  reset();
+});
 document.getElementById('undoBtn').addEventListener('click', undo);
+document.getElementById('resignBtn').addEventListener('click', () => sendNet({ t: 'resign' }));
 document.getElementById('modeBtn').addEventListener('click', () => {
+  if (online) { exitOnline(); return; }
   mode = mode === 'ai' ? 'pvp' : 'ai';
   reset();
 });
+document.getElementById('netBtn').addEventListener('click', () => {
+  document.getElementById('netPanel').classList.toggle('hidden');
+});
+document.getElementById('createRoomBtn').addEventListener('click', createRoom);
+document.getElementById('joinRoomBtn').addEventListener('click', () => joinRoom());
+document.getElementById('roomInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter') joinRoom();
+});
+document.getElementById('copyLinkBtn').addEventListener('click', () => {
+  if (online && online.code) copyText(location.origin + '/?room=' + online.code);
+});
 
 reset();
+
+// 通过邀请链接进入：自动加入房间
+const roomParam = new URLSearchParams(location.search).get('room');
+if (IS_HTTP && roomParam) {
+  document.getElementById('netPanel').classList.remove('hidden');
+  document.getElementById('roomInput').value = roomParam.toUpperCase();
+  joinRoom(roomParam);
+}
 </script>
 </body>
 </html>
